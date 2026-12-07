@@ -1,18 +1,25 @@
-# React + Vite
+# DeBank UI — Multi-Page Web3 Savings Dashboard
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+A clean, responsive 5-page **React + Vite** decentralized finance dashboard built with **ethers.js (v6)** and custom CSS. Connects directly to MetaMask on **Base Sepolia** to interact with the verified [`DeBank`](https://basescan.org) Aave V3 vault contract and a local Node.js event indexer.
 
-Currently, two official plugins are available:
+## Pages & Features
+* **Overview:** Displays live wallet USDC, principal deposited, accrued Aave V3 yield, and total vault balance with quick-navigation cards.
+* **Deposit USDC:** Handles ERC-20 `approve` allowance checks and deposits USDC into Aave V3 in two guided steps.
+* **Withdraw USDC:** Supports partial withdrawals as well as a one-click **Withdraw All (100%)** exit.
+* **Transfer Shares:** Enables instant peer-to-peer internal transfers of yield-bearing vault shares.
+* **On-Chain Event Indexer:** Connects to `debank-indexer` (`http://localhost:3001/api/events`) to display a live transaction ledger with a **My Transactions Only / All Vault Activity** wallet address filter and BaseScan receipt links.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Quick Start
 
-## React Compiler
+```bash
+# Install dependencies
+npm install
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+# Start the local Vite development server (http://localhost:5173)
+npm run dev
+```
 
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
-# debank-ui
-# debank-ui
+## Tech Stack
+* **Frontend:** React 19, Vite, Clean CSS
+* **Web3 Integration:** ethers.js v6 (`BrowserProvider`, `Contract`, `parseUnits`, `formatUnits`)
+* **Network:** Base Sepolia Testnet (`Chain ID: 84532`)
