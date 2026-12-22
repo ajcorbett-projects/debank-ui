@@ -1,26 +1,25 @@
-import { useState, useEffect, useCallback } from "react";
-import { BrowserProvider, Contract, formatUnits, parseUnits } from "ethers";
-import {
-  BASE_SEPOLIA_CHAIN_ID,
-  DEBANK_ADDRESS,
-  USDC_ADDRESS,
-  DEBANK_ABI,
-  ERC20_ABI,
-} from "./contract";
 import "./App.css";
+import { useState, useEffect, useCallback } from "react";
+import {
+  useAccount,
+  useConnect,
+  useDisconnect,
+  useSwitchChain,
+  useReadContract,
+  useWriteContract,
+  useSignTypedData,
+  usePublicClient,
+} from "wagmi";
+import { baseSepolia } from "wagmi/chains";
+import { formatUnits, parseUnits, hexToSignature, toHex } from "viem";
+import { DEBANK_V3_ADDRESS, USDC_ADDRESS, DEBANK_V3_ABI, ERC20_ABI } from "./contract";
 
-const INDEXER_API = "http://localhost:3001/api/events";
+const INDEXER_BASE = "http://localhost:3001";
 
 export default function App() {
-  const [page, setPage] = useState("overview"); // "overview" | "deposit" | "withdraw" | "transfer" | "indexer"
-  const [account, setAccount] = useState("");
+  const [page, setPage] = useState("overview");
   const [status, setStatus] = useState("");
-  const [loading, setLoading] = useState(false);
-
-  const [walletUsdc, setWalletUsdc] = useState("0.00");
-  const [principal, setPrincipal] = useState("0.00");
-  const [earnedYield, setEarnedYield] = useState("0.00");
-  const [totalBalance, setTotalBalance] = useState("0.00");
+  const [busy, setBusy] = useState(false);
 
   const [depositAmt, setDepositAmt] = useState("");
   const [withdrawAmt, setWithdrawAmt] = useState("");
@@ -31,170 +30,209 @@ export default function App() {
   const [indexerError, setIndexerError] = useState("");
   const [onlyMine, setOnlyMine] = useState(false);
 
-  const switchToBaseSepolia = async () => {
-    try {
-      await window.ethereum.request({
-        method: "wallet_switchEthereumChain",
-        params: [{ chainId: BASE_SEPOLIA_CHAIN_ID }],
-      });
-    } catch (err) {
-      if (err.code === 4902) {
-        await window.ethereum.request({
-          method: "wallet_addEthereumChain",
-          params: [
-            {
-              chainId: BASE_SEPOLIA_CHAIN_ID,
-              chainName: "Base Sepolia",
-              nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
-              rpcUrls: ["https://base.org"],
-              blockExplorerUrls: ["https://basescan.org"],
-            },
-          ],
-        });
-      } else {
-        throw err;
-      }
-    }
+  const { address, isConnected, chainId } = useAccount();
+  const { connect, connectors } = useConnect();
+  const { disconnect } = useDisconnect();
+  const { switchChain } = useSwitchChain();
+  const { writeContractAsync } = useWriteContract();
+  const { signTypedDataAsync } = useSignTypedData();
+  const publicClient = usePublicClient();
+
+  const { data: rawWalletUsdc = 0n, refetch: refetchUsdc } = useReadContract({
+    address: USDC_ADDRESS,
+    abi: ERC20_ABI,
+    functionName: "balanceOf",
+    args: address ? [address] : undefined,
+    query: { enabled: !!address, refetchInterval: 6000 },
+  });
+
+  const { data: rawShares = 0n, refetch: refetchShares } = useReadContract({
+    address: DEBANK_V3_ADDRESS,
+    abi: DEBANK_V3_ABI,
+    functionName: "balanceOf",
+    args: address ? [address] : undefined,
+    query: { enabled: !!address, refetchInterval: 6000 },
+  });
+
+  const { data: rawVaultUsdc = 0n, refetch: refetchAssets } = useReadContract({
+    address: DEBANK_V3_ADDRESS,
+    abi: DEBANK_V3_ABI,
+    functionName: "convertToAssets",
+    args: [rawShares],
+    query: { enabled: rawShares > 0n, refetchInterval: 6000 },
+  });
+
+  const { data: isPaused = false } = useReadContract({
+    address: DEBANK_V3_ADDRESS,
+    abi: DEBANK_V3_ABI,
+    functionName: "paused",
+    query: { refetchInterval: 10000 },
+  });
+
+  const refreshAll = async () => {
+    await Promise.all([refetchUsdc(), refetchShares(), refetchAssets()]);
   };
-
-  const loadBalances = useCallback(async (userAddr) => {
-    if (!window.ethereum || !userAddr) return;
-    const provider = new BrowserProvider(window.ethereum);
-    const bank = new Contract(DEBANK_ADDRESS, DEBANK_ABI, provider);
-    const usdc = new Contract(USDC_ADDRESS, ERC20_ABI, provider);
-
-    const [rawWallet, rawPrincipal, rawYield, rawTotal] = await Promise.all([
-      usdc.balanceOf(userAddr),
-      bank.principalDeposited(userAddr),
-      bank.calculateYield(userAddr),
-      bank.totalBalanceOf(userAddr),
-    ]);
-
-    setWalletUsdc(Number(formatUnits(rawWallet, 6)).toFixed(4));
-    setPrincipal(Number(formatUnits(rawPrincipal, 6)).toFixed(4));
-    setEarnedYield(Number(formatUnits(rawYield, 6)).toFixed(6));
-    setTotalBalance(Number(formatUnits(rawTotal, 6)).toFixed(6));
-  }, []);
 
   const fetchIndexerEvents = useCallback(async () => {
     try {
-      const res = await fetch(INDEXER_API);
-      if (!res.ok) throw new Error("Indexer returned an error");
-      const data = await res.json();
-      setIndexerData(data);
+      const res = await fetch(`${INDEXER_BASE}/api/history`);
+      if (!res.ok) throw new Error();
+      setIndexerData(await res.json());
       setIndexerError("");
     } catch {
-      setIndexerError("Local Indexer offline. Start `node indexer.js` in ~/debank-indexer to view live logs.");
+      setIndexerError("Indexer offline. Run `node indexer.js` in ~/debank-indexer.");
     }
   }, []);
 
-  const connectWallet = async () => {
-    if (!window.ethereum) {
-      setStatus("Please install MetaMask to use DeBank.");
-      return;
-    }
+  useEffect(() => {
+    if (page === "indexer") fetchIndexerEvents();
+  }, [page, fetchIndexerEvents]);
+
+  // 1. Gasless EIP-3009 Deposit (0 ETH needed by user)
+  const handleGaslessDeposit = async () => {
+    if (!depositAmt || Number(depositAmt) <= 0 || !address) return;
     try {
-      setLoading(true);
-      await switchToBaseSepolia();
-      const provider = new BrowserProvider(window.ethereum);
-      const accounts = await provider.send("eth_requestAccounts", []);
-      const activeAccount = accounts[0];
-      setAccount(activeAccount);
-      await loadBalances(activeAccount);
-      setStatus("Connected to Base Sepolia!");
+      setBusy(true);
+      const assets = parseUnits(depositAmt, 6);
+      const validAfter = 0n;
+      const validBefore = BigInt(Math.floor(Date.now() / 1000) + 3600);
+      const nonce = toHex(crypto.getRandomValues(new Uint8Array(32)));
+
+      setStatus("Sign free EIP-3009 authorization in MetaMask (0 ETH gas)...");
+      const signatureHex = await signTypedDataAsync({
+        domain: {
+          name: "USDC",
+          version: "2",
+          chainId: baseSepolia.id,
+          verifyingContract: USDC_ADDRESS,
+        },
+        types: {
+          TransferWithAuthorization: [
+            { name: "from", type: "address" },
+            { name: "to", type: "address" },
+            { name: "value", type: "uint256" },
+            { name: "validAfter", type: "uint256" },
+            { name: "validBefore", type: "uint256" },
+            { name: "nonce", type: "bytes32" },
+          ],
+        },
+        primaryType: "TransferWithAuthorization",
+        message: {
+          from: address,
+          to: DEBANK_V3_ADDRESS,
+          value: assets,
+          validAfter,
+          validBefore,
+          nonce,
+        },
+      });
+
+      const sig = hexToSignature(signatureHex);
+      setStatus("Sending signed authorization to Relayer...");
+
+      const res = await fetch(`${INDEXER_BASE}/api/relay-deposit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          depositor: address,
+          assets: assets.toString(),
+          validAfter: validAfter.toString(),
+          validBefore: validBefore.toString(),
+          nonce,
+          v: Number(sig.v),
+          r: sig.r,
+          s: sig.s,
+        }),
+      });
+
+      const result = await res.json();
+      if (!result.ok) throw new Error(result.error);
+
+      setDepositAmt("");
+      await refreshAll();
+      setStatus(`Gasless deposit confirmed! Tx: ${result.txHash.slice(0, 10)}...`);
     } catch (err) {
-      setStatus(`Connection error: ${err.message}`);
+      setStatus(`Gasless deposit failed: ${err.shortMessage || err.message}`);
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
-  useEffect(() => {
-    if (account) {
-      const interval = setInterval(() => loadBalances(account), 8000);
-      return () => clearInterval(interval);
-    }
-  }, [account, loadBalances]);
-
-  useEffect(() => {
-    if (page === "indexer") {
-      fetchIndexerEvents();
-    }
-  }, [page, fetchIndexerEvents]);
-
-  const handleDeposit = async (e) => {
+    const handleStandardDeposit = async (e) => {
     e.preventDefault();
-    if (!depositAmt || Number(depositAmt) <= 0) return;
+    if (!depositAmt || Number(depositAmt) <= 0 || !address) return;
     try {
-      setLoading(true);
-      const provider = new BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
-      const usdc = new Contract(USDC_ADDRESS, ERC20_ABI, signer);
-      const bank = new Contract(DEBANK_ADDRESS, DEBANK_ABI, signer);
+      setBusy(true);
+      const assets = parseUnits(depositAmt, 6);
+      setStatus("Step 1/2: Approving USDC...");
+      const approveHash = await writeContractAsync({
+        address: USDC_ADDRESS,
+        abi: ERC20_ABI,
+        functionName: "approve",
+        args: [DEBANK_V3_ADDRESS, assets],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: approveHash });
 
-      const amountRaw = parseUnits(depositAmt, 6);
-      const currentAllowance = await usdc.allowance(account, DEBANK_ADDRESS);
-
-      if (currentAllowance < amountRaw) {
-        setStatus("Step 1/2: Approving USDC spend in MetaMask...");
-        const approveTx = await usdc.approve(DEBANK_ADDRESS, amountRaw);
-        await approveTx.wait();
-      }
-
-      setStatus("Step 2/2: Depositing USDC into DeBank (Aave V3)...");
-      const depositTx = await bank.deposit(amountRaw);
-      await depositTx.wait();
+      setStatus("Step 2/2: Depositing USDC into DeBank V3...");
+      const depHash = await writeContractAsync({
+        address: DEBANK_V3_ADDRESS,
+        abi: DEBANK_V3_ABI,
+        functionName: "deposit",
+        args: [assets, address],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: depHash });
 
       setDepositAmt("");
-      await loadBalances(account);
-      setStatus("Deposit confirmed and earning Aave V3 yield!");
+      await refreshAll();
+      setStatus("Standard deposit confirmed!");
     } catch (err) {
-      setStatus(`Deposit failed: ${err.reason || err.message}`);
+      setStatus(`Deposit failed: ${err.shortMessage || err.message}`);
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
   const handleWithdraw = async (e) => {
     e.preventDefault();
-    if (!withdrawAmt || Number(withdrawAmt) <= 0) return;
+    if (!withdrawAmt || Number(withdrawAmt) <= 0 || !address) return;
     try {
-      setLoading(true);
-      const provider = new BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
-      const bank = new Contract(DEBANK_ADDRESS, DEBANK_ABI, signer);
-
-      setStatus("Withdrawing USDC from Aave V3...");
-      const tx = await bank.withdraw(parseUnits(withdrawAmt, 6));
-      await tx.wait();
-
+      setBusy(true);
+      setStatus("Withdrawing USDC...");
+      const hash = await writeContractAsync({
+        address: DEBANK_V3_ADDRESS,
+        abi: DEBANK_V3_ABI,
+        functionName: "withdraw",
+        args: [parseUnits(withdrawAmt, 6), address, address],
+      });
+      await publicClient.waitForTransactionReceipt({ hash });
       setWithdrawAmt("");
-      await loadBalances(account);
-      setStatus("Withdrawal complete!");
+      await refreshAll();
+      setStatus("Withdrawal confirmed!");
     } catch (err) {
-      setStatus(`Withdraw failed: ${err.reason || err.message}`);
+      setStatus(`Withdraw failed: ${err.shortMessage || err.message}`);
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
-  const handleWithdrawAll = async () => {
+  const handleRedeemAll = async () => {
+    if (rawShares === 0n || !address) return;
     try {
-      setLoading(true);
-      const provider = new BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
-      const bank = new Contract(DEBANK_ADDRESS, DEBANK_ABI, signer);
-
-      setStatus("Withdrawing 100% of principal + yield...");
-      const tx = await bank.withdrawAll();
-      await tx.wait();
-
-      await loadBalances(account);
-      setStatus("Full balance withdrawn cleanly to your wallet!");
+      setBusy(true);
+      setStatus("Redeeming 100% of dbUSDC3 shares...");
+      const hash = await writeContractAsync({
+        address: DEBANK_V3_ADDRESS,
+        abi: DEBANK_V3_ABI,
+        functionName: "redeem",
+        args: [rawShares, address, address],
+      });
+      await publicClient.waitForTransactionReceipt({ hash });
+      await refreshAll();
+      setStatus("100% of dbUSDC3 shares redeemed!");
     } catch (err) {
-      setStatus(`Withdraw All failed: ${err.reason || err.message}`);
+      setStatus(`Redeem failed: ${err.shortMessage || err.message}`);
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
@@ -202,140 +240,145 @@ export default function App() {
     e.preventDefault();
     if (!transferTo || !transferAmt || Number(transferAmt) <= 0) return;
     try {
-      setLoading(true);
-      const provider = new BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
-      const bank = new Contract(DEBANK_ADDRESS, DEBANK_ABI, signer);
-
-      setStatus("Transferring yield-bearing shares internally...");
-      const tx = await bank.transfer(transferTo, parseUnits(transferAmt, 6));
-      await tx.wait();
-
+      setBusy(true);
+      const sharesToSend = await publicClient.readContract({
+        address: DEBANK_V3_ADDRESS,
+        abi: DEBANK_V3_ABI,
+        functionName: "convertToShares",
+        args: [parseUnits(transferAmt, 6)],
+      });
+      setStatus("Transferring dbUSDC3 shares...");
+      const hash = await writeContractAsync({
+        address: DEBANK_V3_ADDRESS,
+        abi: DEBANK_V3_ABI,
+        functionName: "transfer",
+        args: [transferTo, sharesToSend],
+      });
+      await publicClient.waitForTransactionReceipt({ hash });
       setTransferTo("");
       setTransferAmt("");
-      await loadBalances(account);
-      setStatus("Internal transfer complete!");
+      await refreshAll();
+      setStatus("Transfer confirmed!");
     } catch (err) {
-      setStatus(`Transfer failed: ${err.reason || err.message}`);
+      setStatus(`Transfer failed: ${err.shortMessage || err.message}`);
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
+
+  const walletUsdcFmt = Number(formatUnits(rawWalletUsdc, 6)).toFixed(4);
+  const sharesFmt = Number(formatUnits(rawShares, 9)).toFixed(4);
+  const vaultUsdcFmt = Number(formatUnits(rawVaultUsdc, 6)).toFixed(6);
 
   return (
     <div className="container">
       <header className="header">
         <div>
-          <h1>DeBank Aave V3 Vault</h1>
+          <h1>DeBank V3 • Neobank Vault</h1>
           <p className="subtitle">
-            Base Sepolia ({DEBANK_ADDRESS.slice(0, 6)}...{DEBANK_ADDRESS.slice(-4)})
+            Base Sepolia ({DEBANK_V3_ADDRESS.slice(0, 6)}...{DEBANK_V3_ADDRESS.slice(-4)}) •{" "}
+            <strong style={{ color: isPaused ? "#f87171" : "#10b981" }}>
+              {isPaused ? "PAUSED (Exits Open)" : "ACTIVE"}
+            </strong>
           </p>
         </div>
-        <button className="btn primary" onClick={connectWallet} disabled={loading}>
-          {account ? `${account.slice(0, 6)}...${account.slice(-4)}` : "Connect MetaMask"}
-        </button>
+
+        {!isConnected ? (
+          <button className="btn primary" onClick={() => connect({ connector: connectors[0] })}>
+            Connect Wallet
+          </button>
+        ) : chainId !== baseSepolia.id ? (
+          <button className="btn danger" onClick={() => switchChain({ chainId: baseSepolia.id })}>
+            Switch to Base Sepolia
+          </button>
+        ) : (
+          <button className="btn" onClick={() => disconnect()}>
+            {address.slice(0, 6)}...{address.slice(-4)} (Disconnect)
+          </button>
+        )}
       </header>
 
       <nav className="navbar">
-        <button className={`nav-link ${page === "overview" ? "active" : ""}`} onClick={() => setPage("overview")}>
-          Overview
-        </button>
-        <button className={`nav-link ${page === "deposit" ? "active" : ""}`} onClick={() => setPage("deposit")}>
-          Deposit USDC
-        </button>
-        <button className={`nav-link ${page === "withdraw" ? "active" : ""}`} onClick={() => setPage("withdraw")}>
-          Withdraw USDC
-        </button>
-        <button className={`nav-link ${page === "transfer" ? "active" : ""}`} onClick={() => setPage("transfer")}>
-          Transfer Shares
-        </button>
-        <button className={`nav-link ${page === "indexer" ? "active" : ""}`} onClick={() => setPage("indexer")}>
-          On-Chain Event Indexer
-        </button>
+        {[
+          ["overview", "Overview"],
+          ["deposit", "Gasless Deposit"],
+          ["withdraw", "Asymmetric Withdraw"],
+          ["transfer", "Transfer dbUSDC3"],
+          ["indexer", "On-Chain Event Indexer"],
+        ].map(([key, label]) => (
+          <button
+            key={key}
+            className={`nav-link ${page === key ? "active" : ""}`}
+            onClick={() => setPage(key)}
+          >
+            {label}
+          </button>
+        ))}
       </nav>
 
       {status && <div className="status-banner">{status}</div>}
 
       {page === "overview" && (
-        <>
-          <section className="stats-grid">
-            <div className="card">
-              <span className="label">Wallet USDC</span>
-              <strong className="value">{walletUsdc} USDC</strong>
-            </div>
-            <div className="card">
-              <span className="label">Principal Deposited</span>
-              <strong className="value">{principal} USDC</strong>
-            </div>
-            <div className="card highlight">
-              <span className="label">Live Aave Yield Earned</span>
-              <strong className="value">+{earnedYield} USDC</strong>
-            </div>
-            <div className="card">
-              <span className="label">Total Vault Balance</span>
-              <strong className="value">{totalBalance} USDC</strong>
-            </div>
-          </section>
-
-          <section className="actions-grid">
-            <div className="card">
-              <h3>Deposit USDC</h3>
-              <p className="subtitle">Supply USDC into Aave V3 and earn continuous yield.</p>
-              <button className="btn primary" onClick={() => setPage("deposit")}>Go to Deposit →</button>
-            </div>
-            <div className="card">
-              <h3>Withdraw USDC</h3>
-              <p className="subtitle">Withdraw a partial amount or exit 100% of principal + yield.</p>
-              <button className="btn" onClick={() => setPage("withdraw")}>Go to Withdraw →</button>
-            </div>
-            <div className="card">
-              <h3>Transfer Vault Shares</h3>
-              <p className="subtitle">Send yield-bearing shares instantly to another address.</p>
-              <button className="btn" onClick={() => setPage("transfer")}>Go to Transfer →</button>
-            </div>
-            <div className="card">
-              <h3>On-Chain Event Indexer</h3>
-              <p className="subtitle">Inspect permanent deposit, withdrawal, and transfer logs.</p>
-              <button className="btn" onClick={() => setPage("indexer")}>Open Ledger →</button>
-            </div>
-          </section>
-        </>
+        <section className="stats-grid">
+          <div className="card">
+            <span className="label">Circle Wallet USDC</span>
+            <strong className="value">{walletUsdcFmt} USDC</strong>
+          </div>
+          <div className="card">
+            <span className="label">Vault Shares Held</span>
+            <strong className="value">{sharesFmt} dbUSDC3</strong>
+          </div>
+          <div className="card highlight">
+            <span className="label">Total Vault Value</span>
+            <strong className="value">{vaultUsdcFmt} USDC</strong>
+          </div>
+        </section>
       )}
 
       {page === "deposit" && (
-        <form className="card page-card" onSubmit={handleDeposit}>
-          <h2>Deposit USDC</h2>
-          <p className="subtitle">Available in Wallet: <strong>{walletUsdc} USDC</strong></p>
+        <form className="card page-card" onSubmit={handleStandardDeposit}>
+          <h2>Deposit Circle USDC</h2>
+          <p className="subtitle">Available: <strong>{walletUsdcFmt} USDC</strong></p>
           <input
             type="number"
             step="any"
-            placeholder="Amount to deposit (e.g. 50)"
+            placeholder="Amount (e.g. 2)"
             value={depositAmt}
             onChange={(e) => setDepositAmt(e.target.value)}
           />
-          <button className="btn primary" type="submit" disabled={!account || loading}>
-            {account ? "Deposit to Aave V3" : "Connect MetaMask First"}
+          <button
+            className="btn primary"
+            type="button"
+            onClick={handleGaslessDeposit}
+            disabled={!isConnected || busy || isPaused}
+          >
+            ⚡ Gasless Deposit (0 ETH Needed)
+          </button>
+          <button className="btn" type="submit" disabled={!isConnected || busy || isPaused}>
+            Standard Deposit (Approve + Deposit)
           </button>
         </form>
       )}
 
       {page === "withdraw" && (
         <form className="card page-card" onSubmit={handleWithdraw}>
-          <h2>Withdraw USDC</h2>
-          <p className="subtitle">Total Vault Balance: <strong>{totalBalance} USDC</strong></p>
+          <h2>Asymmetric Withdraw / Redeem</h2>
+          <p className="subtitle">
+            Exits remain open even during an emergency pause. Value: <strong>{vaultUsdcFmt} USDC</strong>
+          </p>
           <input
             type="number"
             step="any"
-            placeholder="Amount to withdraw (e.g. 25)"
+            placeholder="Amount to withdraw"
             value={withdrawAmt}
             onChange={(e) => setWithdrawAmt(e.target.value)}
           />
           <div className="btn-row">
-            <button className="btn" type="submit" disabled={!account || loading}>
-              Withdraw Partial
+            <button className="btn" type="submit" disabled={!isConnected || busy}>
+              Withdraw USDC
             </button>
-            <button className="btn danger" type="button" onClick={handleWithdrawAll} disabled={!account || loading}>
-              Withdraw All (100%)
+            <button className="btn danger" type="button" onClick={handleRedeemAll} disabled={!isConnected || busy}>
+              Redeem All (100%)
             </button>
           </div>
         </form>
@@ -343,8 +386,8 @@ export default function App() {
 
       {page === "transfer" && (
         <form className="card page-card" onSubmit={handleTransfer}>
-          <h2>Transfer Vault Shares</h2>
-          <p className="subtitle">Transferable Vault Value: <strong>{totalBalance} USDC</strong></p>
+          <h2>Transfer dbUSDC3 Shares</h2>
+          <p className="subtitle">Available Value: <strong>{vaultUsdcFmt} USDC</strong></p>
           <input
             type="text"
             placeholder="Recipient 0x address"
@@ -358,8 +401,8 @@ export default function App() {
             value={transferAmt}
             onChange={(e) => setTransferAmt(e.target.value)}
           />
-          <button className="btn primary" type="submit" disabled={!account || loading}>
-            {account ? "Send Instant Transfer" : "Connect MetaMask First"}
+          <button className="btn primary" type="submit" disabled={!isConnected || busy}>
+            Send dbUSDC3 Tokens
           </button>
         </form>
       )}
@@ -371,14 +414,12 @@ export default function App() {
               <h2 style={{ margin: 0 }}>DeBank On-Chain Event Indexer</h2>
               <p className="subtitle">Indexed up to block {indexerData.lastSyncedBlock}</p>
             </div>
-            ////////////////////////
-          <div className="btn-row">
+            <div className="btn-row">
               <button
                 className={`btn ${onlyMine ? "primary" : ""}`}
                 style={{ flex: "none" }}
                 onClick={() => setOnlyMine(!onlyMine)}
-                disabled={!account}
-                title={!account ? "Connect MetaMask to filter by your address" : ""}
+                disabled={!address}
               >
                 {onlyMine ? "My Transactions Only" : "All Vault Activity"}
               </button>
@@ -393,7 +434,6 @@ export default function App() {
           ) : (
             <table className="history-table">
               <thead>
-
                 <tr>
                   <th>Event</th>
                   <th>User</th>
@@ -404,15 +444,15 @@ export default function App() {
                 </tr>
               </thead>
               <tbody>
-                {[...indexerData.events]
+                              {[...indexerData.events]
                   .filter((e) => {
-                    if (!onlyMine || !account) return true;
-                    const me = account.toLowerCase();
+                    if (!onlyMine || !address) return true;
+                    const me = address.toLowerCase();
                     return (
                       e.user?.toLowerCase() === me ||
                       e.counterparty?.toLowerCase() === me
                     );
-                  })               
+                  })
                   .sort((a, b) => b.blockNumber - a.blockNumber)
                   .map((e, i) => (
                     <tr key={`${e.txHash}-${i}`}>
@@ -421,7 +461,7 @@ export default function App() {
                       <td><code>{e.counterparty.startsWith("0x") ? `${e.counterparty.slice(0, 6)}...${e.counterparty.slice(-4)}` : e.counterparty}</code></td>
                       <td style={{ color: e.amount.startsWith("-") ? "#f87171" : "#10b981", fontWeight: 600 }}>{e.amount}</td>
                       <td>{e.blockNumber}</td>
-                      <td><a href={`https://basescan.org{e.txHash}`} target="_blank" rel="noreferrer">BaseScan ↗</a></td>
+                      <td><a href={`https://sepolia.basescan.org{e.txHash}`} target="_blank" rel="noreferrer">BaseScan ↗</a></td>
                     </tr>
                   ))}
               </tbody>
